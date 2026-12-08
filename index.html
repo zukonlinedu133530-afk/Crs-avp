@@ -246,6 +246,7 @@
                         <span id="gps-accuracy" class="font-bold">± 8 m</span>
                     </div>
                 </div>
+                <div id="gps-status-line" class="text-[11px] font-bold text-slate-500 dark:text-slate-400 px-1">Bornage RRN 2026 v2 • appuie sur GPS</div>
             </div>
 
             <!-- Carte Leaflet + Repli hors ligne Canvas -->
@@ -1225,10 +1226,10 @@
         }
 
         // Plus proche segment de bornage (optionnellement limité à une route). Retourne {road, side, distM, km, dept, conc}
-        function nearestOnRoads(lat, lng, roadFilter) {
+        function nearestOnRoads(lat, lng, roadFilter, margin) {
             const db = getPrDb();
             const k = Math.cos(lat * Math.PI / 180);
-            const MARGIN = 0.005; // ~550 m, pré-filtre rapide
+            const MARGIN = margin || 0.005; // ~550 m par défaut, pré-filtre rapide
             let best = null;
             for (let c = 0; c < db.length; c++) {
                 const ch = db[c];
@@ -1249,6 +1250,7 @@
                         best = {
                             road: ch.r, side: ch.s, distM,
                             km: A[0] + (t * (B[1] - A[1])) / 1000,
+                            brg: (Math.atan2(dx, dy) * 180 / Math.PI + 360) % 360, // cap du sens PR croissant
                             dept: A[4], conc: A[5] ? 'C' : 'N'
                         };
                     }
@@ -1279,6 +1281,36 @@
             return { outOfRange: true };
         }
 
+        // Libellés de sens par route : [PR croissant, PR décroissant]
+        const ROAD_DIR_LABELS = {
+            A50: ['Sens Marseille → Toulon', 'Sens Toulon → Marseille']
+        };
+        let lastDirRef = null; // dernier point de référence {road, km}
+        function detectDirection(hit, pos) {
+            let increasing = null;
+            const heading = pos.coords.heading, speed = pos.coords.speed;
+            if (Number.isFinite(heading) && Number.isFinite(speed) && speed > 2) {
+                let diff = Math.abs(heading - hit.brg) % 360;
+                if (diff > 180) diff = 360 - diff;
+                if (diff < 70) increasing = true;
+                else if (diff > 110) increasing = false;
+            }
+            if (increasing === null) {
+                if (!lastDirRef || lastDirRef.road !== hit.road) {
+                    lastDirRef = { road: hit.road, km: hit.km };
+                } else if (Math.abs(hit.km - lastDirRef.km) >= 0.03) { // ≥ 30 m de déplacement
+                    increasing = hit.km > lastDirRef.km;
+                    lastDirRef = { road: hit.road, km: hit.km };
+                }
+            } else {
+                lastDirRef = { road: hit.road, km: hit.km };
+            }
+            if (increasing === null) return null;
+            const lbl = ROAD_DIR_LABELS[hit.road];
+            if (lbl) return increasing ? lbl[0] : lbl[1];
+            return increasing ? 'Sens PR croissant' : 'Sens PR décroissant';
+        }
+
         function applyGpsPosition(pos) {
             state.lat = Number(pos.coords.latitude.toFixed(6));
             state.lng = Number(pos.coords.longitude.toFixed(6));
@@ -1299,10 +1331,17 @@
             if (hit && hit.distM <= maxD) {
                 state.roadCode = hit.road;
                 state.prKm = Number(hit.km.toFixed(3));
+                const newDir = detectDirection(hit, pos);
+                if (newDir) state.roadDir = newDir;
                 msg = `${hit.road} • ${formatPrDisplay(state.prKm)} • dép. ${hit.dept} (à ${Math.round(hit.distM)} m de l'axe)`;
             } else {
-                msg = `Aucune route du bornage à moins de ${Math.round(maxD)} m — PR inchangé`;
+                const far = nearestOnRoads(state.lat, state.lng, null, 0.15);
+                msg = far
+                    ? `Pas sur une route du bornage (précision ±${state.accuracyM} m). Plus proche : ${far.road} à ${far.distM >= 1000 ? (far.distM / 1000).toFixed(1) + ' km' : Math.round(far.distM) + ' m'}`
+                    : `Pas sur une route du bornage (aucune dans 15 km) — PR inchangé`;
             }
+            const st = document.getElementById('gps-status-line');
+            if (st) st.textContent = `GPS ${state.lastTimestamp} • ${msg}`;
             setPrInputsFromState();
             refreshPrUI();
             saveState();
@@ -1337,7 +1376,7 @@
             gpsWatchId = navigator.geolocation.watchPosition(
                 pos => {
                     const msg = applyGpsPosition(pos);
-                    if (msg !== lastToast && lastToast === '') showToast(msg, 'success');
+                    if (lastToast === '') showToast(msg, msg.startsWith('Pas sur') ? 'warn' : 'success');
                     lastToast = msg;
                 },
                 err => {
